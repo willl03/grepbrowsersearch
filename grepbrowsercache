@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+set -euo pipefail 2>/dev/null || set -eu
+
+### Info
+usage() {
+  cat <<'EOF'
+Usage:
+  grepbrowsercache <search_term> [-C N |--context N] [start_directory]
+
+Description:
+  Search recursively (case-insensitive) under start_directory
+  Set your browser's cache directory under Config, DIR="..."
+
+Features:
+  - Lists files when the -C option is not specified
+  - Lists & group context lines when the -C option is specified
+  - Limits characters before and after match to avoid printing long one-liners (TXT_AROUND)
+  - Limits context lines length (TXT_CTXMAX)
+  - Trims leading spaces & tabs from output
+  - Handles multiple matches in a single file
+  - Treats binary files as text
+
+Options:
+  -C N, --context N   Show N lines of context around matches (grouped by file)
+  -h, --help          Show this help
+
+Examples:
+  grepbrowsercache "search_term"
+  grepbrowsercache "search_term" "/other/directory"
+  grepbrowsercache "search_term" -C 5
+  grepbrowsercache "search_term" -C 5 "/other/directory"
+
+Installation:
+  Place this in /usr/local/bin/
+  chmod +x /usr/local/bin/grepbrowsercache
+EOF
+}
+
+### Config
+DIR="Set default search directory here" # Default search directory
+TXT_AROUND=50                # Visible chars kept before/after the first match on matching lines (default: 50)
+TXT_CTXMAX=$((2*TXT_AROUND)) # Max visible chars shown for context-only lines (default: 2*TXT_AROUND)
+
+### Script
+CONTEXT=""
+TERM=""
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -C|--context)
+      [[ $# -lt 2 ]] && { echo "Error: missing value for $1" >&2; exit 1; }
+      CONTEXT="$2"
+      shift 2
+      ;;
+    --context=*)
+      CONTEXT="${1#*=}"
+      shift
+      ;;
+    --) shift; break ;;
+    -*)
+      echo "Error: unknown option: $1" >&2
+      usage
+      exit 1
+      ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+[[ $# -gt 0 ]] && ARGS+=("$@")
+
+if [[ ${#ARGS[@]} -lt 1 || ${#ARGS[@]} -gt 2 ]]; then
+  usage
+  exit 1
+fi
+
+TERM="${ARGS[0]}"
+[[ ${#ARGS[@]} -eq 2 ]] && DIR="${ARGS[1]}"
+
+[[ -z "$TERM" ]] && { echo "Error: search_term is required." >&2; exit 1; }
+[[ ! -d "$DIR" ]] && { echo "Error: directory not found: $DIR" >&2; exit 2; }
+
+if [[ -n "${CONTEXT:-}" ]]; then
+  if ! [[ "$CONTEXT" =~ ^[0-9]+$ ]]; then
+    echo "Error: context must be a non-negative integer (got: $CONTEXT)" >&2
+    exit 3
+  fi
+
+  ### AWK trimming
+  # Match lines: keep TXT_AROUND characters before and after first match
+  # Context lines: cap to TXT_CTXMAX characters from start
+  # Trim leading spaces & tabs
+  AWK_TRIM='
+    function min(a,b){ return a<b?a:b }
+    function max(a,b){ return a>b?a:b }
+
+    # Find 1-based index of needle in haystack, case-insensitive, literal substring
+    function index_ci(hay, needle,   H, N) {
+      H = tolower(hay); N = tolower(needle);
+      return index(H, N);
+    }
+
+    function print_capped(ln, sep, txt, cap,   out) {
+      if (length(txt) > cap) out = substr(txt, 1, cap) "…";
+      else out = txt;
+      print LN_ON ln LN_OFF SEP_ON sep SEP_OFF out;
+    }
+
+    /^--$/ { print; next }
+
+    match($0, /^([0-9]+)([:\-])(.*)$/, m) {
+      ln  = m[1];
+      sep = m[2];
+      txt = m[3];
+
+      # Trim leading spaces/tabs on the content part
+      sub(/^[ \t]+/, "", txt);
+
+      if (sep == "-") {
+        # context-only line: cap hard
+        print_capped(ln, sep, txt, CTXMAX);
+        next;
+      }
+
+      # matching line: trim around the FIRST match occurrence
+      pos = index_ci(txt, TERM);
+
+      if (pos == 0) {
+        # Fallback: still never dump huge lines
+        print_capped(ln, ":", txt, CTXMAX);
+        next;
+      }
+
+      mlen = length(TERM);
+
+      start = max(1, pos - AROUND);
+      end   = min(length(txt), pos + mlen + AROUND - 1);
+
+      prefix = (start > 1) ? "…" : "";
+      suffix = (end < length(txt)) ? "…" : "";
+
+      snip = substr(txt, start, end - start + 1);
+
+      # highlight first match within the snippet (literal substring)
+      rel  = pos - start + 1;
+      pre  = substr(snip, 1, rel - 1);
+      mat  = substr(snip, rel, mlen);
+      post = substr(snip, rel + mlen);
+
+      print LN_ON ln LN_OFF SEP_ON ":" SEP_OFF prefix pre HL_ON mat HL_OFF post suffix;
+      next;
+    }
+
+    # Any other line: cap and also trim leading whitespace as a last resort
+    {
+      line = $0;
+      sub(/^[ \t]+/, "", line);
+      if (length(line) > CTXMAX + 32) print substr(line, 1, CTXMAX) "…";
+      else print line;
+    }
+  '
+
+  ### AWK colors
+  # Match highlight
+  AWK_HL_ON=$'\033[1;31m'    # bright red
+  AWK_HL_OFF=$'\033[0m'
+  # File header
+  FILE_ON=$'\033[1;34m'      # bright blue (file)
+  FILE_OFF=$'\033[0m'
+  # Line numbers
+  LN_ON=$'\033[0;32m'        # green (line number)
+  LN_OFF=$'\033[0m'
+  # Separators
+  SEP_ON=$'\033[0;36m'       # cyan (":" and "-")
+  SEP_OFF=$'\033[0m'
+
+  ### grep with context
+  while IFS= read -r -d '' file; do
+    echo "${FILE_ON}=== ${file} ===${FILE_OFF}"
+    # -a => Process a binary file as if it were text
+    # -i => Ignore case distinctions in patterns and input data
+    # -n => Prefix each line of output with the ine number within the file. Needed for grouping.
+    # -h => Suppress filename so output is strictly N:... / N-...
+    # --color=never => keep it plain so awk can trim and handle the color
+    grep -ainh --color=never -C "$CONTEXT" -- "$TERM" "$file" \
+      | LC_ALL=C awk -v TERM="$TERM" \
+            -v AROUND="$TXT_AROUND" \
+            -v CTXMAX="$TXT_CTXMAX" \
+            -v HL_ON="$AWK_HL_ON" \
+            -v HL_OFF="$AWK_HL_OFF" \
+            -v LN_ON="$LN_ON" \
+            -v LN_OFF="$LN_OFF" \
+            -v SEP_ON="$SEP_ON" \
+            -v SEP_OFF="$SEP_OFF" \
+            "$AWK_TRIM" \
+      || true
+
+    echo
+  # -a => Process a binary file as if it were text
+  # -i => Ignore case distinctions in patterns and input data
+  # -r => Recursive search
+  # -l => Print the name of each input file from which output would normally have been printed
+  # -Z => Output a zero byte (the ASCII NUL character) instead of the character that normally follows a file name
+  done < <(grep -airlZ -- "$TERM" "$DIR")
+
+### grep list files
+else
+  # -a => Process a binary file as if it were text
+  # -i => Ignore case distinctions in patterns and input data
+  # -r => Recursive search
+  # -l => Print the name of each input file from which output would normally have been printed
+  grep -airl -- "$TERM" "$DIR"
+fi
